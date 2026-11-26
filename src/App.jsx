@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 
-const SpeechRecognition =
-  window.SpeechRecognition || window.webkitSpeechRecognition;
+const CHUNK_SECONDS = 5;
+const OVERLAP_SECONDS = 0.6;
+const TARGET_SAMPLE_RATE = 16000;
 
 function MicrophoneIcon({ active = false }) {
   return (
@@ -30,120 +31,352 @@ function MicrophoneIcon({ active = false }) {
   );
 }
 
+function resampleAudio(audio, inputRate) {
+  const ratio = inputRate / TARGET_SAMPLE_RATE;
+  const outputLength = Math.floor(audio.length / ratio);
+  const output = new Float32Array(outputLength);
+
+  for (let index = 0; index < outputLength; index += 1) {
+    const position = index * ratio;
+    const left = Math.floor(position);
+    const fraction = position - left;
+    const right = Math.min(left + 1, audio.length - 1);
+    output[index] = audio[left] * (1 - fraction) + audio[right] * fraction;
+  }
+
+  return output;
+}
+
+function normalizeWord(word) {
+  return word
+    .replace(/[\u064B-\u065F\u0670]/g, "")
+    .replace(/[.,!?،؛:؟"'()[\]{}]/g, "")
+    .toLowerCase();
+}
+
+function appendTranscript(previous, next) {
+  const previousWords = previous.trim().split(/\s+/).filter(Boolean);
+  const nextWords = next.trim().split(/\s+/).filter(Boolean);
+  const maxOverlap = Math.min(8, previousWords.length, nextWords.length);
+  let overlap = 0;
+
+  for (let size = maxOverlap; size > 0; size -= 1) {
+    const left = previousWords.slice(-size).map(normalizeWord);
+    const right = nextWords.slice(0, size).map(normalizeWord);
+    if (left.every((word, index) => word && word === right[index])) {
+      overlap = size;
+      break;
+    }
+  }
+
+  return [...previousWords, ...nextWords.slice(overlap)].join(" ");
+}
+
 function App() {
   const [isRecording, setIsRecording] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [status, setStatus] = useState("اضغط على الزر وابدأ بالتحدث");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const streamRef = useRef(null);
-  const recognitionRef = useRef(null);
+  const workerRef = useRef(null);
+  const modelReadyRef = useRef(false);
+  const audioContextRef = useRef(null);
+  const sourceRef = useRef(null);
+  const processorRef = useRef(null);
+  const silentGainRef = useRef(null);
   const recordingRef = useRef(false);
-  const finalTranscriptRef = useRef("");
+  const sessionIdRef = useRef(0);
+  const transcriptRef = useRef("");
+  const sampleBufferRef = useRef([]);
+  const bufferedSamplesRef = useRef(0);
+  const overlapRef = useRef(new Float32Array(0));
+
+  const closeAudioContext = () => {
+    processorRef.current?.disconnect();
+    sourceRef.current?.disconnect();
+    silentGainRef.current?.disconnect();
+    processorRef.current = null;
+    sourceRef.current = null;
+    silentGainRef.current = null;
+
+    if (audioContextRef.current && audioContextRef.current.state !== "closed") {
+      audioContextRef.current.close();
+    }
+    audioContextRef.current = null;
+  };
 
   const releaseMicrophone = () => {
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
   };
 
-  const stopRecording = () => {
-    recordingRef.current = false;
-    setIsRecording(false);
-    setStatus("انتهى التسجيل");
-    recognitionRef.current?.stop();
-    recognitionRef.current = null;
-    releaseMicrophone();
+  const resetAudioBuffer = () => {
+    sampleBufferRef.current = [];
+    bufferedSamplesRef.current = 0;
+    overlapRef.current = new Float32Array(0);
+  };
+
+  const sendAudio = (samples, sampleRate) => {
+    if (!workerRef.current || samples.length === 0) return;
+    const rms =
+      Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length);
+    if (rms < 0.005) return;
+
+    const overlap = overlapRef.current;
+    const combined = new Float32Array(overlap.length + samples.length);
+    combined.set(overlap);
+    combined.set(samples, overlap.length);
+    overlapRef.current = samples.slice(
+      Math.max(0, samples.length - Math.round(sampleRate * OVERLAP_SECONDS)),
+    );
+
+    const resampled = resampleAudio(combined, sampleRate);
+    workerRef.current.postMessage({ type: "audio", samples: resampled }, [
+      resampled.buffer,
+    ]);
+  };
+
+  const handleAudioSamples = (input, sampleRate) => {
+    if (!recordingRef.current) return;
+    const copy = new Float32Array(input);
+    sampleBufferRef.current.push(copy);
+    bufferedSamplesRef.current += copy.length;
+
+    const chunkSize = Math.round(sampleRate * CHUNK_SECONDS);
+    while (bufferedSamplesRef.current >= chunkSize) {
+      const chunk = new Float32Array(chunkSize);
+      let written = 0;
+      const remainder = [];
+      let remainderLength = 0;
+
+      for (const part of sampleBufferRef.current) {
+        if (written < chunkSize) {
+          const count = Math.min(part.length, chunkSize - written);
+          chunk.set(part.subarray(0, count), written);
+          written += count;
+          if (count < part.length) {
+            const rest = part.slice(count);
+            remainder.push(rest);
+            remainderLength += rest.length;
+          }
+        } else {
+          remainder.push(part);
+          remainderLength += part.length;
+        }
+      }
+
+      sampleBufferRef.current = remainder;
+      bufferedSamplesRef.current = remainderLength;
+      sendAudio(chunk, sampleRate);
+    }
+  };
+
+  const startAudioCapture = async (sessionId) => {
+    if (sessionIdRef.current !== sessionId || !streamRef.current) return;
+
+    const audioContext = audioContextRef.current;
+    if (!audioContext || audioContext.state === "closed") {
+      setError("تعذّر تهيئة الصوت في هذا المتصفح. أعد المحاولة.");
+      setIsLoading(false);
+      releaseMicrophone();
+      return;
+    }
+
+    try {
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
+
+      const source = audioContext.createMediaStreamSource(streamRef.current);
+      let processor;
+
+      if (audioContext.audioWorklet && window.AudioWorkletNode) {
+        try {
+          await audioContext.audioWorklet.addModule(
+            new URL("./audio-capture.worklet.js", import.meta.url),
+          );
+          if (sessionIdRef.current !== sessionId || !streamRef.current) return;
+          processor = new AudioWorkletNode(audioContext, "voice-capture-processor");
+          processor.port.onmessage = (event) =>
+            handleAudioSamples(event.data, audioContext.sampleRate);
+        } catch {
+          if (sessionIdRef.current !== sessionId || !streamRef.current) return;
+          processor = audioContext.createScriptProcessor(4096, 1, 1);
+          processor.onaudioprocess = (event) =>
+            handleAudioSamples(
+              event.inputBuffer.getChannelData(0),
+              audioContext.sampleRate,
+            );
+        }
+      } else {
+        processor = audioContext.createScriptProcessor(4096, 1, 1);
+        processor.onaudioprocess = (event) =>
+          handleAudioSamples(
+            event.inputBuffer.getChannelData(0),
+            audioContext.sampleRate,
+          );
+      }
+
+      if (sessionIdRef.current !== sessionId || !streamRef.current) {
+        source.disconnect();
+        processor.disconnect();
+        return;
+      }
+
+      const silentGain = audioContext.createGain();
+      silentGain.gain.value = 0;
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(audioContext.destination);
+      sourceRef.current = source;
+      processorRef.current = processor;
+      silentGainRef.current = silentGain;
+      recordingRef.current = true;
+      setIsLoading(false);
+      setIsRecording(true);
+      setStatus("أستمع إليك — تتم معالجة الصوت على دفعات");
+    } catch (audioError) {
+      setError(
+        audioError instanceof Error
+          ? `تعذّر بدء التقاط الصوت: ${audioError.message}`
+          : "تعذّر بدء التقاط الصوت.",
+      );
+      setIsLoading(false);
+      setStatus("تعذّر بدء التسجيل");
+      releaseMicrophone();
+      closeAudioContext();
+    }
+  };
+
+  const handleWorkerMessage = (event) => {
+    const message = event.data;
+
+    if (message.type === "progress") {
+      const progress = message.progress;
+      if (typeof progress?.progress === "number") {
+        setStatus(`تحميل نموذج التعرّف ${Math.round(progress.progress)}٪`);
+      } else {
+        setStatus("يتم تحميل نموذج التعرّف — قد يستغرق ذلك وقتاً أول مرة");
+      }
+      return;
+    }
+
+    if (message.type === "ready") {
+      modelReadyRef.current = true;
+      const sessionId = sessionIdRef.current;
+      startAudioCapture(sessionId);
+      return;
+    }
+
+    if (message.type === "transcript") {
+      transcriptRef.current = appendTranscript(transcriptRef.current, message.text);
+      setTranscript(transcriptRef.current);
+      return;
+    }
+
+    if (message.type === "error") {
+      setError(`تعذّر التعرّف على الكلام: ${message.message}`);
+      if (!modelReadyRef.current) {
+        setIsLoading(false);
+        setStatus("تعذّر تحميل نموذج الصوت");
+        releaseMicrophone();
+        closeAudioContext();
+      }
+    }
   };
 
   const startRecording = async () => {
     setError("");
     setCopied(false);
+    const sessionId = sessionIdRef.current + 1;
+    sessionIdRef.current = sessionId;
+    setIsLoading(true);
+    setStatus("بانتظار إذن الميكروفون...");
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setError("المتصفح لا يدعم الوصول إلى الميكروفون. جرّب متصفحاً حديثاً.");
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass || !navigator.mediaDevices?.getUserMedia) {
+      setError("المتصفح لا يدعم التقاط الصوت المطلوب. جرّب متصفحاً حديثاً.");
+      setIsLoading(false);
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
+      const audioContext = new AudioContextClass();
+      audioContextRef.current = audioContext;
+      await audioContext.resume();
 
-      if (!SpeechRecognition) {
-        releaseMicrophone();
-        setError(
-          "تم السماح بالميكروفون، لكن متصفحك لا يدعم تحويل الكلام إلى نص. جرّب Chrome أو Edge.",
-        );
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (sessionIdRef.current !== sessionId) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
+      resetAudioBuffer();
+
+      if (modelReadyRef.current) {
+        startAudioCapture(sessionId);
         return;
       }
 
-      const recognition = new SpeechRecognition();
-      recognition.lang = "ar-SA";
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
-      recognitionRef.current = recognition;
-      recordingRef.current = true;
-
-      recognition.onstart = () => {
-        setIsRecording(true);
-        setStatus("أستمع إليك الآن...");
-      };
-
-      recognition.onresult = (event) => {
-        let interimTranscript = "";
-        for (let index = event.resultIndex; index < event.results.length; index += 1) {
-          const result = event.results[index];
-          const spokenText = result[0].transcript;
-          if (result.isFinal) {
-            finalTranscriptRef.current += `${spokenText} `;
-          } else {
-            interimTranscript += spokenText;
-          }
-        }
-        setTranscript(`${finalTranscriptRef.current}${interimTranscript}`.trimStart());
-      };
-
-      recognition.onerror = (event) => {
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-          setError("لم يُسمح باستخدام الميكروفون أو خدمة التعرّف على الكلام.");
-          recordingRef.current = false;
-          setIsRecording(false);
+      setStatus("يتم تجهيز نموذج تحويل الصوت محلياً...");
+      if (!workerRef.current) {
+        const worker = new Worker(
+          new URL("./transcription.worker.js", import.meta.url),
+          { type: "module" },
+        );
+        worker.onmessage = handleWorkerMessage;
+        worker.onerror = () => {
+          setError("تعذّر تشغيل نموذج الصوت في هذا المتصفح.");
+          setIsLoading(false);
           releaseMicrophone();
-          return;
-        }
-        if (event.error !== "no-speech" && event.error !== "aborted") {
-          setError("حدث خطأ أثناء التعرّف على الكلام. حاول بدء التسجيل من جديد.");
-        }
-      };
-
-      recognition.onend = () => {
-        if (recordingRef.current && recognitionRef.current === recognition) {
-          try {
-            recognition.start();
-          } catch {
-            recordingRef.current = false;
-            setIsRecording(false);
-            setStatus("انتهى التسجيل");
-            releaseMicrophone();
-          }
-        } else if (recognitionRef.current === recognition) {
-          recognitionRef.current = null;
-        }
-      };
-
-      recognition.start();
+          closeAudioContext();
+        };
+        workerRef.current = worker;
+        worker.postMessage({ type: "load" });
+      }
     } catch (permissionError) {
+      closeAudioContext();
       releaseMicrophone();
-      if (permissionError.name === "NotAllowedError" || permissionError.name === "SecurityError") {
+      setIsLoading(false);
+      if (
+        permissionError.name === "NotAllowedError" ||
+        permissionError.name === "SecurityError"
+      ) {
         setError("لم تسمح بالوصول إلى الميكروفون. يمكنك السماح به من إعدادات الموقع.");
       } else {
-        setError("تعذّر تشغيل الميكروفون. تأكد من توصيله ثم حاول مرة أخرى.");
+        setError("تعذّر تشغيل الميكروفون أو نموذج الصوت. حاول مرة أخرى.");
       }
     }
   };
 
+  const stopRecording = () => {
+    sessionIdRef.current += 1;
+    if (recordingRef.current && audioContextRef.current) {
+      const remaining = bufferedSamplesRef.current;
+      if (remaining > audioContextRef.current.sampleRate * 0.5) {
+        const tail = new Float32Array(remaining);
+        let offset = 0;
+        for (const part of sampleBufferRef.current) {
+          tail.set(part, offset);
+          offset += part.length;
+        }
+        sendAudio(tail, audioContextRef.current.sampleRate);
+      }
+    }
+
+    recordingRef.current = false;
+    setIsLoading(false);
+    setIsRecording(false);
+    setStatus("انتهى التسجيل");
+    resetAudioBuffer();
+    releaseMicrophone();
+    closeAudioContext();
+  };
+
   const clearTranscript = () => {
-    finalTranscriptRef.current = "";
+    transcriptRef.current = "";
     setTranscript("");
     setCopied(false);
   };
@@ -161,11 +394,15 @@ function App() {
   useEffect(
     () => () => {
       recordingRef.current = false;
-      recognitionRef.current?.stop();
       releaseMicrophone();
+      closeAudioContext();
+      workerRef.current?.terminate();
     },
     [],
   );
+
+  const microphoneOn =
+    isRecording || (isLoading && Boolean(streamRef.current));
 
   return (
     <main className="page-shell">
@@ -178,7 +415,7 @@ function App() {
         </a>
         <span className="privacy-note">
           <span className="privacy-dot" />
-          يعمل مباشرة من متصفحك
+          يعالج الصوت على جهازك
         </span>
       </header>
 
@@ -188,43 +425,43 @@ function App() {
           تحويل الكلام إلى نص
         </div>
         <h1 id="page-title">
-          كلامك، <span>مكتوب فوراً.</span>
+          كلامك، <span>مكتوب أثناء حديثك.</span>
         </h1>
         <p className="hero-copy">
-          ابدأ بالتحدث وشاهد كلماتك تظهر على الشاشة مباشرة.
+          تحدث بالعربية وسيحوّل الموقع صوتك إلى نص على جهازك.
           <br />
-          لا حاجة إلى رفع ملفات أو إنشاء حساب.
+          يتم تنزيل نموذج التعرف عند أول استخدام.
         </p>
 
         <div className="recording-panel">
           <div className="recording-topline">
             <div className="live-status">
-              <span className={isRecording ? "status-light active" : "status-light"} />
+              <span className={microphoneOn ? "status-light active" : "status-light"} />
               <span>{status}</span>
             </div>
             <span className="language-label">العربية</span>
           </div>
 
           <div className="mic-stage">
-            <div className={isRecording ? "mic-halo is-active" : "mic-halo"}>
+            <div className={microphoneOn ? "mic-halo is-active" : "mic-halo"}>
               <div className="mic-circle">
                 <MicrophoneIcon active={isRecording} />
               </div>
             </div>
             <span className="mic-caption">
-              {isRecording ? "الميكروفون يعمل" : "الميكروفون متوقف"}
+              {microphoneOn ? "الميكروفون يعمل" : "الميكروفون متوقف"}
             </span>
           </div>
 
           <button
             className={isRecording ? "record-button stop-button" : "record-button"}
-            onClick={isRecording ? stopRecording : startRecording}
+            onClick={isRecording || isLoading ? stopRecording : startRecording}
             type="button"
           >
-            {isRecording ? (
+            {isRecording || isLoading ? (
               <>
                 <span className="stop-square" />
-                إيقاف التسجيل
+                {isLoading ? "إلغاء" : "إيقاف التسجيل"}
               </>
             ) : (
               <>
@@ -234,7 +471,7 @@ function App() {
             )}
           </button>
           <p className="permission-hint">
-            سيطلب متصفحك إذناً قبل تشغيل الميكروفون
+            سيطلب متصفحك إذناً للميكروفون — يُنزّل نموذجاً كبيراً عند أول استخدام
           </p>
         </div>
 
@@ -247,7 +484,7 @@ function App() {
         <section className="transcript-card" aria-labelledby="transcript-title">
           <div className="transcript-heading">
             <div>
-              <span className="transcript-kicker">النص المباشر</span>
+              <span className="transcript-kicker">النص أثناء التسجيل</span>
               <h2 id="transcript-title">ما تقوله يظهر هنا</h2>
             </div>
             <div className="transcript-actions">
@@ -294,15 +531,19 @@ function App() {
             {transcript || (
               <span className="placeholder-text">
                 {isRecording
-                  ? "تحدث الآن، وسيظهر النص هنا..."
+                  ? "تحدث الآن، سيظهر التفريغ بعد معالجة كل مقطع..."
                   : "سيظهر النص الذي تتحدث به هنا بمجرد بدء التسجيل."}
               </span>
             )}
             {isRecording && transcript && <span className="typing-cursor" />}
           </div>
           <div className="transcript-footer">
-            <span>{transcript ? `${transcript.trim().split(/\s+/).length} كلمة` : "جاهز للتسجيل"}</span>
-            <span>التعرّف على الكلام بواسطة المتصفح</span>
+            <span>
+              {transcript
+                ? `${transcript.trim().split(/\s+/).length} كلمة`
+                : "جاهز للتسجيل"}
+            </span>
+            <span>المعالجة محلياً بواسطة نموذج مفتوح المصدر</span>
           </div>
         </section>
 
@@ -322,7 +563,7 @@ function App() {
               strokeLinejoin="round"
             />
           </svg>
-          لا يحفظ الموقع تسجيلك — يعتمد التعرّف على خدمة المتصفح
+          لا يُرفع الصوت إلى خادم الموقع — يلزم اتصال بالإنترنت لتنزيل النموذج أول مرة
         </p>
       </section>
     </main>
